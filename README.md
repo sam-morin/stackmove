@@ -13,18 +13,16 @@ stackmove
 
 ## Install
 
-> Replace `YOURUSER/YOURREPO` with your GitHub repo. If you committed the script as `stackmove.sh`, change the filename at the end of the URL (keep the install path as `/usr/local/bin/stackmove`).
-
 **Install and run:**
 
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/YOURUSER/YOURREPO/main/stackmove -o /usr/local/bin/stackmove && sudo chmod +x /usr/local/bin/stackmove && stackmove
+sudo curl -fsSL https://raw.githubusercontent.com/sam-morin/stackmove/main/stackmove -o /usr/local/bin/stackmove && sudo chmod +x /usr/local/bin/stackmove && stackmove
 ```
 
 **Run once without installing:**
 
 ```bash
-f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/YOURUSER/YOURREPO/main/stackmove -o "$f" && bash "$f"
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/sam-morin/stackmove/main/stackmove -o "$f" && bash "$f"
 ```
 
 **Update later:** run the install one-liner again.
