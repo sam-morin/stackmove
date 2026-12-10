@@ -1,0 +1,1076 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  stackmove — back up and migrate a Docker Compose stack, with ALL of its data,
+#              to another host (LXC / VM / server) on your LAN.
+#
+#  Usage
+#    cd /opt/stacks/myapp && stackmove        interactive: migrate or back up
+#    stackmove restore /path/to/bundle        restore a bundle on this host
+#    stackmove portcheck [bundle]             check stack ports on this host
+#    stackmove --help
+#
+#  What it moves
+#    * the whole stack directory (compose files, .env, configs, ./relative binds)
+#    * every named volume (data copied straight from the volume)
+#    * bind mounts that live OUTSIDE the stack dir (restored to the same path)
+#    * secrets/configs/env_files that live outside the stack dir
+#    * images that can't be pulled (locally built) — or all images, if you want
+#
+#  Requirements: Debian/Ubuntu-ish host, root (or sudo), docker + compose v2,
+#  jq (source side only, auto-installed), ssh. Optional: zstd, rsync, pv.
+# =============================================================================
+set -Eeuo pipefail
+shopt -s nullglob
+
+VERSION="1.0.0"
+SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)"
+TS="$(date +%Y%m%d-%H%M%S)"
+if [[ ! -f $SELF ]]; then
+  echo "stackmove must run from a file (it copies itself to the target), not piped into bash." >&2
+  echo "Install it:  curl -fsSL <url> -o /usr/local/bin/stackmove && chmod +x /usr/local/bin/stackmove" >&2
+  exit 1
+fi
+
+# ----------------------------------------------------------------------------- ui
+if [[ -t 1 ]]; then
+  B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; D=$'\e[2m'; N=$'\e[0m'
+else
+  B=''; R=''; G=''; Y=''; C=''; D=''; N=''
+fi
+info() { printf '%s==>%s %s\n' "$C" "$N" "$*"; }
+ok()   { printf '%s ok%s  %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s !!%s  %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%s ERROR:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+hr()   { printf '%s%s%s\n' "$D" "------------------------------------------------------------------------" "$N"; }
+STEP=0; STEPS=0
+step() { STEP=$((STEP+1)); printf '\n%s[%d/%d] %s%s\n' "$B" "$STEP" "$STEPS" "$*" "$N"; STEP_T0=$SECONDS; }
+done_step() { ok "${1:-done} ${D}($((SECONDS-STEP_T0))s)${N}"; }
+hsize() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+
+YES=0
+# ask VAR "question" [default]
+ask() {
+  local __v=$1 q=$2 def=${3-} a=''
+  if (( YES )); then printf -v "$__v" '%s' "$def"; return; fi
+  read -r -p "  ${B}?${N} $q${def:+ ${D}[$def]${N}}: " a </dev/tty || true
+  printf -v "$__v" '%s' "${a:-$def}"
+}
+# ask_yn "question" Y|N   -> exit status 0 = yes
+ask_yn() {
+  local q=$1 def=${2:-Y} a hint
+  if (( YES )); then [[ $def == Y ]]; return; fi
+  [[ $def == Y ]] && hint="Y/n" || hint="y/N"
+  while :; do
+    read -r -p "  ${B}?${N} $q ${D}[$hint]${N}: " a </dev/tty || a=''
+    a=${a:-$def}
+    case ${a,,} in y|yes) return 0;; n|no) return 1;; esac
+  done
+}
+# ask_choice VAR "question" default_number "label1" "label2" ...   -> VAR = number
+ask_choice() {
+  local __v=$1 q=$2 def=$3; shift 3
+  local i=1 a
+  if (( YES )); then printf -v "$__v" '%s' "$def"; return; fi
+  printf '  %s?%s %s\n' "$B" "$N" "$q"
+  for l in "$@"; do printf '      %d) %s%s\n' "$i" "$l" "$( (( i == def )) && echo "  ${D}(default)${N}")"; i=$((i+1)); done
+  while :; do
+    read -r -p "    choice ${D}[$def]${N}: " a </dev/tty || a=''
+    a=${a:-$def}
+    if [[ $a =~ ^[0-9]+$ ]] && (( a >= 1 && a <= $# )); then printf -v "$__v" '%s' "$a"; return; fi
+  done
+}
+
+need_root() {
+  if [[ $EUID -ne 0 ]]; then
+    command -v sudo >/dev/null || die "run as root (sudo not found)"
+    exec sudo -E bash "$SELF" "$@"
+  fi
+}
+
+ensure_pkg() { # ensure_pkg <cmd> <apt-pkg> required|optional
+  command -v "$1" >/dev/null && return 0
+  if [[ $3 == required ]]; then
+    command -v apt-get >/dev/null || die "'$1' is required. Install it and re-run."
+    ask_yn "'$1' is required but not installed. Install it now (apt-get install $2)?" Y || die "'$1' is required"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$2" >/dev/null 2>&1 \
+      || { apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$2" >/dev/null; } \
+      || die "could not install $2"
+    ok "installed $2"
+  fi
+  if [[ $3 == optional ]] && command -v apt-get >/dev/null && ask_yn "'$1' isn't installed – install it? (much faster compression)" Y; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$2" >/dev/null 2>&1 && ok "installed $2"
+  fi
+  command -v "$1" >/dev/null
+}
+
+check_docker() {
+  command -v docker >/dev/null || die "docker is not installed (see https://docs.docker.com/engine/install/debian/)"
+  docker info >/dev/null 2>&1 || die "cannot talk to the docker daemon (is it running?)"
+  docker compose version >/dev/null 2>&1 \
+    || die "docker compose v2 not found (apt-get install docker-compose-plugin  or  docker-compose-v2)"
+}
+
+# ------------------------------------------------------------------ compression
+# COMP is one of: zstd | gzip
+comp_cmd() {
+  case $COMP in
+    zstd) zstd -q -T0 -3 -c ;;
+    gzip) if command -v pigz >/dev/null; then pigz -1 -c; else gzip -1 -c; fi ;;
+  esac
+}
+decomp_cmd() {
+  case $COMP in
+    zstd) zstd -q -d -c ;;
+    gzip) if command -v pigz >/dev/null; then pigz -d -c; else gzip -d -c; fi ;;
+  esac
+}
+comp_ext() { [[ $COMP == zstd ]] && echo zst || echo gz; }
+
+HAVE_PV=0; command -v pv >/dev/null && HAVE_PV=1
+meter() { # meter <size-bytes> <label>
+  if (( HAVE_PV )) && [[ -t 2 ]]; then pv -f -p -t -e -r -b -s "${1:-0}" -N "$2"; else cat; fi
+}
+
+# tar_out <outfile> <size> <label> <tar args...>
+tar_out() {
+  local out=$1 size=$2 label=$3; shift 3
+  local st
+  set +e
+  tar --numeric-owner --warning=no-file-ignored -cpf - "$@" | meter "$size" "$label" | comp_cmd >"$out"
+  st=("${PIPESTATUS[@]}")
+  set -e
+  if (( st[0] > 1 || st[1] != 0 || st[2] != 0 )); then die "archiving $label failed (tar=${st[0]} compress=${st[2]})"; fi
+  (( st[0] == 1 )) && warn "$label: some files changed while being archived (stack was running?)"
+  return 0
+}
+# tar_in <infile> <dir> <label>
+tar_in() {
+  local in=$1 dir=$2 label=$3 st
+  set +e
+  decomp_cmd <"$in" | meter "$(stat -c %s "$in")" "$label" | tar --numeric-owner -xpf - -C "$dir"
+  st=("${PIPESTATUS[@]}")
+  set -e
+  (( st[0] == 0 && st[2] == 0 )) || die "extracting $label failed (decompress=${st[0]} tar=${st[2]})"
+}
+
+# -------------------------------------------------------------------- port check
+# prints "proto port who" for every listening socket + docker published port
+listening_ports() {
+  if command -v ss >/dev/null; then
+    ss -Hlntp 2>/dev/null | awk '{a=$4; sub(/.*:/,"",a); u=$0; if (sub(/.*users:\(\(/,"",u)) {sub(/,.*/,"",u); gsub(/"/,"",u)} else u="?"; print "tcp", a, u}'
+    ss -Hlnup 2>/dev/null | awk '{a=$4; sub(/.*:/,"",a); u=$0; if (sub(/.*users:\(\(/,"",u)) {sub(/,.*/,"",u); gsub(/"/,"",u)} else u="?"; print "udp", a, u}'
+  else
+    local f la st
+    for f in /proc/net/tcp /proc/net/tcp6; do
+      [[ -r $f ]] || continue
+      while read -r _ la _ st _; do [[ $st == 0A ]] && echo "tcp $((16#${la##*:})) ?"; done < <(tail -n +2 "$f")
+    done
+    for f in /proc/net/udp /proc/net/udp6; do
+      [[ -r $f ]] || continue
+      while read -r _ la _ st _; do [[ $st == 07 ]] && echo "udp $((16#${la##*:})) ?"; done < <(tail -n +2 "$f")
+    done
+  fi
+  if command -v docker >/dev/null; then
+    local name ports m pub proto a b p
+    while IFS=$'\t' read -r name ports; do
+      while read -r m; do
+        [[ -z $m ]] && continue
+        pub=${m%%->*}; proto=${m##*/}
+        a=${pub%-*}; b=${pub#*-}
+        for ((p=a; p<=b; p++)); do echo "$proto $p container:$name"; done
+      done < <(grep -oE '[0-9]+(-[0-9]+)?->[0-9]+(-[0-9]+)?/(tcp|udp)' <<<"$ports" | sed -E 's/^([0-9-]+)->[0-9-]+\/(tcp|udp)$/\1->\/\2/' | sort -u)
+    done < <(docker ps --format '{{.Names}}{{"\t"}}{{.Ports}}' 2>/dev/null)
+  fi
+}
+
+# port_conflicts < ports.tsv   (proto host_ip published service target)
+# prints one line per conflict; returns 1 if any
+port_conflicts() {
+  declare -A used=()
+  local proto port who
+  while read -r proto port who; do
+    [[ $port =~ ^[0-9]+$ ]] || continue
+    used["$proto/$port"]="${used["$proto/$port"]:+${used["$proto/$port"]}, }$who"
+  done < <(listening_ports | sort -u)
+  local pub svc a b p bad=0
+  while IFS=$'\t' read -r proto _ pub svc _; do
+    [[ -z $proto || $proto == \#* ]] && continue
+    a=${pub%-*}; b=${pub#*-}
+    [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] || continue
+    for ((p=a; p<=b; p++)); do
+      if [[ -n ${used["$proto/$p"]:-} ]]; then
+        echo "$p/$proto (service '$svc') is already in use by: ${used["$proto/$p"]}"
+        bad=1
+      fi
+    done
+  done
+  return $bad
+}
+
+# ------------------------------------------------------------- compose analysis
+COMPOSE_CANDIDATES=(compose.yaml compose.yml docker-compose.yaml docker-compose.yml)
+
+is_system_path() {
+  case "$1" in
+    /|/var/run/docker.sock|/run|/run/*|/var/run|/var/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*| \
+    /etc/localtime|/etc/timezone|/etc/hostname|/etc/hosts|/etc/resolv.conf|/etc/machine-id| \
+    /usr/share/zoneinfo|/usr/share/zoneinfo/*|/lib/modules|/lib/modules/*|/usr/lib/modules|/usr/lib/modules/*| \
+    /var/lib/docker|/var/lib/docker/*|/boot|/boot/*|/tmp|/etc|/usr|/var|/home|/root|/opt|/srv|/mnt|/media)
+      return 0 ;;
+  esac
+  return 1
+}
+
+analyze_stack() {
+  local found=0 f
+  for f in "${COMPOSE_CANDIDATES[@]}"; do [[ -f $f ]] && found=1; done
+  [[ -n ${COMPOSE_FILE:-} ]] && found=1
+  grep -qs '^COMPOSE_FILE=' .env && found=1
+  (( found )) || die "no compose file here. cd into the stack directory (the one with compose.yml / docker-compose.yml) and run again."
+
+  SRC_DIR=$PWD
+  local err; err=$(mktemp)
+  if ! CFG_JSON=$(docker compose config --format json 2>"$err"); then
+    cat "$err" >&2; rm -f "$err"; die "'docker compose config' failed in $SRC_DIR"
+  fi
+  rm -f "$err"
+  PROJECT=$(jq -r '.name' <<<"$CFG_JSON")
+  mapfile -t SERVICES < <(jq -r '.services | keys[]' <<<"$CFG_JSON")
+  RUNNING=$(docker compose ps -q --status running 2>/dev/null | wc -l)
+
+  # explicit project name? (top-level name: in a compose file, or COMPOSE_PROJECT_NAME)
+  PROJECT_EXPLICIT=0
+  if [[ -n ${COMPOSE_PROJECT_NAME:-} ]] || grep -qs '^COMPOSE_PROJECT_NAME=' .env || \
+     grep -qsE '^name:' ./*compose*.y*ml; then PROJECT_EXPLICIT=1; fi
+
+  # ---- volumes
+  V_KEY=(); V_NAME=(); V_EXT=(); V_MODE=(); V_WHY=(); V_SIZE=(); V_MP=()
+  local key name ext driver otype oo odev mode why mp size
+  local -a extra_binds=()
+  while IFS=$'\t' read -r key name ext driver otype oo odev; do
+    [[ $otype == - ]] && otype=''; [[ $oo == - ]] && oo=''; [[ $odev == - ]] && odev=''
+    mode=data; why='-'; mp='-'; size=0
+    if [[ $driver != local ]]; then
+      mode=skip; why="driver '$driver' – data lives on that storage, not copied"
+    elif [[ $otype =~ ^(nfs|nfs4|cifs|smb)$ ]]; then
+      mode=skip; why="network volume ($otype) – target mounts the same share"
+    elif [[ $oo == *bind* && -n $odev ]]; then
+      mode=skip; why="bind-backed volume – copying $odev as a bind mount"
+      extra_binds+=("$odev")
+    elif [[ -n $otype && $otype != none ]]; then
+      mode=skip; why="driver_opts type=$otype – not copied"
+    fi
+    if [[ $mode == data ]]; then
+      if docker volume inspect "$name" >/dev/null 2>&1; then
+        mp=$(docker volume inspect -f '{{.Mountpoint}}' "$name")
+        if [[ -d $mp ]]; then
+          size=$(du -sb "$mp" 2>/dev/null | cut -f1); size=${size:-0}
+        else
+          die "volume $name: mountpoint $mp is not accessible from this shell (rootless docker isn't supported)"
+        fi
+      else
+        mode=skip; why="volume not created yet on this host (stack never started?)"
+      fi
+    fi
+    V_KEY+=("$key"); V_NAME+=("$name"); V_EXT+=("$ext"); V_MODE+=("$mode"); V_WHY+=("$why"); V_SIZE+=("$size"); V_MP+=("$mp")
+  done < <(jq -r '(.volumes // {}) | to_entries[] |
+      [ .key, (.value.name // .key),
+        (if (.value.external // false) == false then "false" else "true" end),
+        (.value.driver // "local"),
+        ((.value.driver_opts.type // "") | if . == "" then "-" else . end),
+        ((.value.driver_opts.o // "") | if . == "" then "-" else . end),
+        ((.value.driver_opts.device // "") | if . == "" then "-" else . end) ] | @tsv' <<<"$CFG_JSON")
+
+  # ---- bind mounts / out-of-tree files
+  local -a raw=()
+  mapfile -t raw < <(jq -r '[ (.services[]?.volumes[]? | select(.type == "bind") | .source),
+                              ((.secrets // {})[] | .file // empty),
+                              ((.configs // {})[] | .file // empty),
+                              (.services[]?.env_file[]? | if type == "object" then .path else . end)
+                            ] | map(select(. != null and . != "")) | unique[]' <<<"$CFG_JSON")
+  raw+=("${extra_binds[@]}")
+  B_EXT=(); B_SYS=(); B_MISSING=(); B_SIZE=()
+  local p
+  local -a cand=()
+  for p in "${raw[@]}"; do
+    case "$p" in "$SRC_DIR"|"$SRC_DIR"/*) continue ;; esac     # travels with the stack dir
+    if is_system_path "$p"; then B_SYS+=("$p"); continue; fi
+    if [[ ! -e $p ]]; then B_MISSING+=("$p"); continue; fi
+    cand+=("$p")
+  done
+  # drop paths nested inside another selected path
+  local last=''
+  while IFS= read -r p; do
+    [[ -z $p ]] && continue
+    if [[ -n $last && ( $p == "$last" || $p == "$last"/* ) ]]; then continue; fi
+    B_EXT+=("$p"); last=$p
+  done < <(printf '%s\n' "${cand[@]}" | sort -u)
+  for p in "${B_EXT[@]}"; do B_SIZE+=("$(du -sb "$p" 2>/dev/null | cut -f1)"); done
+
+  # ---- ports, host-network services, anonymous volumes, external networks
+  mapfile -t PORTS < <(jq -r '.services | to_entries[] | .key as $s | .value.ports[]? |
+      select((.published // "") | tostring != "") |
+      [ (.protocol // "tcp"), ((.host_ip // "") | if . == "" then "-" else . end),
+        (.published | tostring), $s, (.target | tostring) ] | @tsv' <<<"$CFG_JSON")
+  mapfile -t HOSTNET < <(jq -r '.services | to_entries[] | select(.value.network_mode == "host") | .key' <<<"$CFG_JSON")
+  mapfile -t ANON < <(jq -r '.services | to_entries[] | .key as $s | .value.volumes[]? |
+      select(.type == "volume" and ((.source // "") == "")) | "\($s):\(.target)"' <<<"$CFG_JSON")
+  EXTNET=(); EXTNET_DRV=()
+  local n
+  while IFS= read -r n; do
+    [[ -z $n ]] && continue
+    EXTNET+=("$n"); EXTNET_DRV+=("$(docker network inspect -f '{{.Driver}}' "$n" 2>/dev/null || echo unknown)")
+  done < <(jq -r '(.networks // {}) | to_entries[] | select((.value.external // false) != false) | (.value.name // .key)' <<<"$CFG_JSON")
+
+  # ---- images
+  IMG_LOCAL=(); IMG_REMOTE=(); IMG_ABSENT=(); IMG_SIZE_LOCAL=0; IMG_SIZE_ALL=0
+  local img nd sz
+  declare -A built=()
+  while IFS= read -r img; do [[ -n $img ]] && built[$img]=1; done < <(jq -r \
+    '.name as $p | .services | to_entries[] | select(.value.build != null) | (.value.image // "\($p)-\(.key)")' <<<"$CFG_JSON")
+  info "checking which images can be pulled from a registry …"
+  while IFS= read -r img; do
+    [[ -z $img ]] && continue
+    if docker image inspect "$img" >/dev/null 2>&1; then
+      nd=$(docker image inspect -f '{{len .RepoDigests}}' "$img")
+      sz=$(docker image inspect -f '{{.Size}}' "$img"); sz=${sz:-0}
+      IMG_SIZE_ALL=$((IMG_SIZE_ALL + sz))
+      # local-only = built by compose, no registry digest, or registry doesn't know it
+      if [[ -n ${built[$img]:-} || $nd == 0 ]] || ! timeout 20 docker manifest inspect "$img" >/dev/null 2>&1; then
+        IMG_LOCAL+=("$img"); IMG_SIZE_LOCAL=$((IMG_SIZE_LOCAL + sz))
+      else
+        IMG_REMOTE+=("$img")
+      fi
+    else
+      IMG_ABSENT+=("$img")
+    fi
+  done < <(docker compose config --images 2>/dev/null | sort -u)
+
+  STACK_SIZE=$(du -sb "$SRC_DIR" 2>/dev/null | cut -f1)
+  local i
+  DATA_TOTAL=$STACK_SIZE
+  for i in "${!V_KEY[@]}"; do DATA_TOTAL=$((DATA_TOTAL + V_SIZE[i])); done
+  for i in "${!B_EXT[@]}"; do DATA_TOTAL=$((DATA_TOTAL + ${B_SIZE[i]:-0})); done
+}
+
+print_discovery() {
+  local i
+  hr
+  printf '%sStack%s       %s  %s(%s)%s\n' "$B" "$N" "$PROJECT" "$D" "$SRC_DIR" "$N"
+  printf '%sServices%s    %s  %s(%d running)%s\n' "$B" "$N" "${SERVICES[*]}" "$D" "$RUNNING" "$N"
+  printf '%sStack dir%s   %s  %s(compose files, .env, ./relative binds)%s\n' "$B" "$N" "$(hsize "$STACK_SIZE")" "$D" "$N"
+  printf '%sVolumes%s\n' "$B" "$N"
+  if ((${#V_KEY[@]} == 0)); then echo "            (none)"; fi
+  for i in "${!V_KEY[@]}"; do
+    if [[ ${V_MODE[i]} == data ]]; then
+      printf '            %-36s %s%s\n' "${V_NAME[i]}" "$(hsize "${V_SIZE[i]}")" "$([[ ${V_EXT[i]} == true ]] && echo "  (external)")"
+    else
+      printf '            %-36s %sskip: %s%s\n' "${V_NAME[i]}" "$Y" "${V_WHY[i]}" "$N"
+    fi
+  done
+  printf '%sOutside binds%s\n' "$B" "$N"
+  if ((${#B_EXT[@]} == 0)); then echo "            (none – everything is inside the stack dir)"; fi
+  for i in "${!B_EXT[@]}"; do printf '            %-36s %s\n' "${B_EXT[i]}" "$(hsize "${B_SIZE[i]:-0}")"; done
+  for i in "${B_SYS[@]}"; do printf '            %-36s %snot copied (system path)%s\n' "$i" "$D" "$N"; done
+  for i in "${B_MISSING[@]}"; do printf '            %-36s %snot copied (does not exist here)%s\n' "$i" "$Y" "$N"; done
+  printf '%sPorts%s       ' "$B" "$N"
+  if ((${#PORTS[@]} == 0)); then echo "(none published)"; else
+    local proto pub svc out=()
+    for i in "${PORTS[@]}"; do IFS=$'\t' read -r proto _ pub svc _ <<<"$i"; out+=("$pub/$proto($svc)"); done
+    echo "${out[*]}"
+  fi
+  printf '%sImages%s      %d from registries' "$B" "$N" "${#IMG_REMOTE[@]}"
+  ((${#IMG_LOCAL[@]})) && printf ', %d local-only (%s): %s' "${#IMG_LOCAL[@]}" "$(hsize "$IMG_SIZE_LOCAL")" "${IMG_LOCAL[*]}"
+  ((${#IMG_ABSENT[@]})) && printf ', %d not pulled yet' "${#IMG_ABSENT[@]}"
+  echo
+  printf '%sTotal data%s  ~%s (before compression)\n' "$B" "$N" "$(hsize "$DATA_TOTAL")"
+  ((${#HOSTNET[@]})) && warn "network_mode: host services (${HOSTNET[*]}) – their ports can't be checked in advance"
+  ((${#ANON[@]})) && warn "anonymous volumes (${ANON[*]}) are tied to containers and are NOT migrated – give them a name in compose if they hold data"
+  ((${#EXTNET[@]})) && info "external networks: ${EXTNET[*]} (will be created on target if missing)"
+  hr
+}
+
+# project name compose will use in <dest> (dir basename unless set explicitly)
+predict_project() { # predict_project <dest> <src_project> <explicit 0|1>
+  if [[ $3 == 1 ]]; then echo "$2"; return; fi
+  basename "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[^a-z0-9]*//'
+}
+# volume name on the target: explicit/external names stay, default ones get the new prefix
+predict_volname() { # predict_volname <key> <src_name> <external> <src_project> <target_project>
+  if [[ $3 == true || $2 != "${4}_$1" ]]; then echo "$2"; else echo "${5}_$1"; fi
+}
+
+# ------------------------------------------------------------------- ssh helpers
+SSH_OPTS=(); TARGET=''; RSUDO=''
+ssh_setup() {
+  SSH_OPTS=(-p "$SSH_PORT" -o ControlMaster=auto -o "ControlPath=/tmp/stackmove-ssh-%C"
+            -o ControlPersist=30m -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o ConnectTimeout=10)
+  local err; err=$(mktemp)
+  info "connecting to $TARGET (you may be asked for the password once)…"
+  if ssh "${SSH_OPTS[@]}" -O check "$TARGET" >/dev/null 2>&1; then :
+  elif ! ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -fN "$TARGET" </dev/null >/dev/null 2>"$err"; then
+    cat "$err" >&2; rm -f "$err"; die "could not ssh to $TARGET -p $SSH_PORT"
+  fi
+  rm -f "$err"
+  SSH_OPEN=1
+  local ruid; ruid=$(rssh 'id -u')
+  if [[ $ruid != 0 ]]; then
+    rssh 'sudo -n true' >/dev/null 2>&1 || die "target user isn't root and has no passwordless sudo. Use root@host or set up NOPASSWD sudo."
+    RSUDO='sudo -n'
+  fi
+  ok "connected to $TARGET${RSUDO:+ (using sudo)}"
+}
+rssh() { ssh "${SSH_OPTS[@]}" "$TARGET" "$@"; }
+# rcmd <cmd> <args...>  — run with proper quoting (and sudo if needed) on the target
+rcmd() { local s; s=$(printf '%q ' "$@"); rssh "${RSUDO:+$RSUDO }$s"; }
+ssh_close() { [[ ${SSH_OPEN:-0} == 1 ]] && ssh "${SSH_OPTS[@]}" -O exit "$TARGET" >/dev/null 2>&1 || true; }
+
+# ------------------------------------------------------------- remote preflight
+# runs ON THE TARGET:  stackmove _preflight <stage> <dest>   (plan on stdin)
+cmd_remote_preflight() {
+  local stage=$1 dest=$2 kind val
+  free_of() { local p=$1; while [[ ! -e $p ]]; do p=$(dirname "$p"); done; df -PB1 "$p" | awk 'NR==2{print $4}'; }
+  dev_of()  { local p=$1; while [[ ! -e $p ]]; do p=$(dirname "$p"); done; stat -c %d "$p"; }
+  echo "arch=$(uname -m)"
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then echo "docker=1"; else echo "docker=0"; fi
+  if docker compose version >/dev/null 2>&1; then echo "compose=1"; else echo "compose=0"; fi
+  command -v zstd  >/dev/null && echo "zstd=1"  || echo "zstd=0"
+  command -v rsync >/dev/null && echo "rsync=1" || echo "rsync=0"
+  echo "stage_free=$(free_of "$stage")"; echo "stage_dev=$(dev_of "$stage")"
+  echo "dest_free=$(free_of "$dest")";   echo "dest_dev=$(dev_of "$dest")"
+  local droot; droot=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+  echo "docker_free=$(free_of "$droot")"; echo "docker_dev=$(dev_of "$droot")"
+  if [[ -d $dest ]] && [[ -n $(ls -A "$dest" 2>/dev/null) ]]; then echo "dest_exists=1"; else echo "dest_exists=0"; fi
+  local ports; ports=$(mktemp)
+  while IFS=$'\t' read -r kind val; do
+    case $kind in
+      vol)  docker volume inspect "$val" >/dev/null 2>&1 && echo "vol_exists=$val" ;;
+      bind) [[ -e $val ]] && echo "bind_exists=$val" ;;
+      net)  docker network inspect "$val" >/dev/null 2>&1 || echo "net_missing=$val" ;;
+      port) printf '%s\n' "$val" >>"$ports" ;;
+    esac
+  done
+  local c
+  while IFS= read -r c; do echo "port_conflict=$c"; done < <(port_conflicts <"$ports" || true)
+  rm -f "$ports"
+}
+
+# ================================================================ MAIN (source)
+usage() {
+  cat <<EOF
+stackmove $VERSION — back up / migrate a docker compose stack with all its data
+
+  cd /path/to/stack && stackmove [options]   interactive migrate or backup
+  stackmove restore <bundle-dir> [options]   restore a bundle on this host
+  stackmove portcheck [bundle-dir]           check published ports on this host
+                                             (no arg = the stack in the current dir)
+
+options (main):   --to user@host   --port 22   --dest /target/dir
+                  --backup-only    --bundle-dir /var/backups/stackmove
+                  --images auto|all|none       --wait 120 (health wait, seconds)
+                  --yes (accept all defaults; needs --to for migrate)
+options (restore):
+                  --dest DIR  --yes  --no-start  --wait SECONDS  --cleanup
+                  --dest-conflict abort|backup   --vol-conflict abort|overwrite
+                  --bind-conflict abort|backup|merge
+EOF
+}
+
+cmd_main() {
+  local o_to='' o_port=22 o_dest='' o_mode='' o_bdir='/var/backups/stackmove' o_img='' o_wait=120
+  while (($#)); do
+    case $1 in
+      --to) o_to=$2; shift ;;
+      --port) o_port=$2; shift ;;
+      --dest) o_dest=$2; shift ;;
+      --backup-only) o_mode=2 ;;
+      --bundle-dir) o_bdir=$2; shift ;;
+      --images) o_img=$2; shift ;;
+      --wait) o_wait=$2; shift ;;
+      -y|--yes) YES=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+  done
+
+  printf '\n%sstackmove %s%s — docker compose stack backup & migration\n\n' "$B" "$VERSION" "$N"
+  check_docker
+  ensure_pkg jq jq required
+  command -v zstd >/dev/null || ensure_pkg zstd zstd optional || true
+  info "inspecting stack in $PWD …"
+  analyze_stack
+  print_discovery
+
+  # ------------------------------------------------------------- questions
+  local MODE
+  if [[ -n $o_mode ]]; then MODE=$o_mode
+  elif [[ -n $o_to ]]; then MODE=1
+  else ask_choice MODE "What do you want to do?" 1 \
+        "Migrate to another host  (backup -> copy -> restore -> start -> verify)" \
+        "Backup only              (create a restorable bundle on this host)"
+  fi
+
+  local R_DEST R_STAGE ok_target=1
+  declare -A PF=()
+  local -a PF_VOL=() PF_BIND=() PF_NET=() PF_PORT=()
+  if [[ $MODE == 1 ]]; then
+    echo; info "Target"
+    TARGET=$o_to
+    while [[ -z $TARGET ]]; do ask TARGET "Target host (user@ip or ip; user defaults to root)" ""; done
+    [[ $TARGET == *@* ]] || TARGET="root@$TARGET"
+    SSH_PORT=$o_port; [[ -z $o_to ]] && ask SSH_PORT "SSH port" "$o_port"
+    R_DEST=${o_dest:-$SRC_DIR}; ask R_DEST "Stack directory on target" "$R_DEST"
+    R_STAGE="/var/tmp/stackmove"; ask R_STAGE "Staging dir on target (needs room for the bundle)" "$R_STAGE"
+    ssh_setup
+    RSTAGE="$R_STAGE/$PROJECT-$TS"
+    trap 'pre_exit' EXIT     # until we start: on abort remove the staging dir on target
+
+    # ship ourselves + run preflight on the target
+    rssh "${RSUDO:+$RSUDO }mkdir -p $(printf %q "$RSTAGE") && ${RSUDO:+$RSUDO }tee $(printf %q "$RSTAGE/stackmove.sh") >/dev/null" <"$SELF"
+    local plan i line k v tp
+    plan=$(
+      tp=$(predict_project "$R_DEST" "$PROJECT" "$PROJECT_EXPLICIT")
+      for i in "${!V_NAME[@]}"; do
+        [[ ${V_MODE[i]} == data ]] && printf 'vol\t%s\n' "$(predict_volname "${V_KEY[i]}" "${V_NAME[i]}" "${V_EXT[i]}" "$PROJECT" "$tp")"
+      done
+      for i in "${B_EXT[@]}"; do printf 'bind\t%s\n' "$i"; done
+      for i in "${EXTNET[@]}"; do printf 'net\t%s\n' "$i"; done
+      for i in "${PORTS[@]}"; do printf 'port\t%s\n' "$i"; done
+    )
+    info "checking target (docker, disk space, ports, conflicts) …"
+    while IFS= read -r line; do
+      k=${line%%=*}; v=${line#*=}
+      case $k in
+        vol_exists) PF_VOL+=("$v") ;; bind_exists) PF_BIND+=("$v") ;;
+        net_missing) PF_NET+=("$v") ;; port_conflict) PF_PORT+=("$v") ;;
+        *) PF[$k]=$v ;;
+      esac
+    done < <(rcmd bash "$RSTAGE/stackmove.sh" _preflight "$RSTAGE" "$R_DEST" <<<"$plan")
+
+    [[ ${PF[docker]:-0} == 1 ]] || die "docker is not installed/running on $TARGET"
+    [[ ${PF[compose]:-0} == 1 ]] || die "docker compose v2 is missing on $TARGET (apt-get install docker-compose-plugin)"
+    ok "docker + compose present on target (${PF[arch]})"
+    if [[ ${PF[arch]} != "$(uname -m)" ]]; then
+      warn "architecture differs: here $(uname -m), target ${PF[arch]} – shipped images won't run there; images will be pulled instead"
+      o_img=none
+    fi
+    # disk space (uncompressed estimate, so it's conservative)
+    declare -A need=()
+    local docker_need=0
+    for i in "${!V_KEY[@]}"; do docker_need=$((docker_need + V_SIZE[i])); done
+    need[${PF[stage_dev]}]=$(( ${need[${PF[stage_dev]}]:-0} + DATA_TOTAL ))
+    need[${PF[dest_dev]}]=$(( ${need[${PF[dest_dev]}]:-0} + STACK_SIZE ))
+    need[${PF[docker_dev]}]=$(( ${need[${PF[docker_dev]}]:-0} + docker_need ))
+    local spaceok=1
+    for k in stage dest docker; do
+      local d=${PF[${k}_dev]} f=${PF[${k}_free]}
+      if (( ${need[$d]:-0} > f )); then spaceok=0; warn "target $k filesystem: ~$(hsize "${need[$d]}") needed, $(hsize "$f") free"; fi
+    done
+    (( spaceok )) && ok "disk space on target looks fine (needs ~$(hsize "$DATA_TOTAL") staging + restored copy)"
+    if ((${#PF_PORT[@]})); then
+      ok_target=0
+      warn "PORT CONFLICTS on $TARGET:"
+      for i in "${PF_PORT[@]}"; do printf '        %s\n' "$i"; done
+    else
+      ok "no port conflicts on target (${#PORTS[@]} published port(s) checked)"
+    fi
+    ((${#PF_NET[@]})) && info "external networks missing on target (will be created): ${PF_NET[*]}"
+    if (( ! ok_target )); then
+      ask_yn "Continue anyway? (the stack will be restored but NOT started on the target)" N || die "aborted – free those ports on $TARGET or change them in compose, then re-run"
+    fi
+  fi
+
+  echo; info "Options"
+  BUNDLE_BASE=$o_bdir
+  ask BUNDLE_BASE "Local bundle (backup) directory" "$BUNDLE_BASE"
+  case "$(readlink -m "$BUNDLE_BASE")" in "$SRC_DIR"|"$SRC_DIR"/*) die "bundle directory must be outside the stack directory";; esac
+
+  local STOP_SRC=0
+  if (( RUNNING > 0 )); then
+    ask_yn "Stop the stack while backing up? (strongly recommended – consistent DB data)" Y && STOP_SRC=1
+  fi
+  local WITH_BINDS=1
+  if ((${#B_EXT[@]})); then
+    ask_yn "Copy the ${#B_EXT[@]} bind mount(s) outside the stack dir ($(printf '%s ' "${B_EXT[@]}"))?" Y || WITH_BINDS=0
+  fi
+  local IMG_MODE=${o_img:-}
+  if [[ -z $IMG_MODE ]]; then
+    local c
+    ask_choice c "Images:" 1 \
+      "auto – ship only images that can't be pulled (${#IMG_LOCAL[@]} local-only), pull the rest on target" \
+      "all  – ship every image (offline target / pin exact versions, ~$(hsize "$IMG_SIZE_ALL"))" \
+      "none – pull/build everything on the target"
+    IMG_MODE=$( case $c in 1) echo auto;; 2) echo all;; 3) echo none;; esac )
+  fi
+
+  local DEST_CONFLICT=abort VOL_CONFLICT=abort BIND_CONFLICT=abort START_TARGET=1 SRC_AFTER=1 ROLLBACK=1 KEEP_BUNDLE=1 CLEAN_REMOTE=1 RESTART_AFTER_BACKUP=1
+  if [[ $MODE == 1 ]]; then
+    if [[ ${PF[dest_exists]:-0} == 1 ]]; then
+      warn "$R_DEST already exists on target and isn't empty"
+      ask_yn "Move it aside (to $R_DEST.stackmove-bak-<time>) and replace it?" N && DEST_CONFLICT=backup \
+        || die "aborted – pick another target directory"
+    fi
+    if ((${#PF_VOL[@]})); then
+      warn "volume(s) already exist on target: ${PF_VOL[*]}"
+      ask_yn "Overwrite their contents with the data from here?" N && VOL_CONFLICT=overwrite || die "aborted – remove those volumes on target first"
+    fi
+    if (( WITH_BINDS )) && ((${#PF_BIND[@]})); then
+      warn "bind path(s) already exist on target: ${PF_BIND[*]}"
+      local bc
+      ask_choice bc "What to do with them?" 1 \
+        "move existing aside (<path>.stackmove-bak-<time>) and copy ours" \
+        "merge – copy our files over the existing ones" \
+        "abort"
+      case $bc in 1) BIND_CONFLICT=backup;; 2) BIND_CONFLICT=merge;; *) die aborted;; esac
+    fi
+    (( ok_target )) || START_TARGET=0
+    if (( ok_target )); then ask_yn "Start the stack on the target after restoring?" Y || START_TARGET=0; fi
+    if (( START_TARGET )); then
+      ask_choice SRC_AFTER "When the target is up and healthy, the stack HERE should be:" 1 \
+        "down     – containers removed, files + volumes kept here as a fallback (won't auto-start on reboot)" \
+        "stopped  – containers kept but stopped (note: restart: always will start them again on reboot)" \
+        "running  – start it again here too (clone; both copies run)"
+      ask_yn "If the target fails to come up healthy, stop it there and restart the stack here?" Y || ROLLBACK=0
+    else
+      SRC_AFTER=0
+      if (( RUNNING > 0 )); then ask_yn "Restart the stack here when done (since target won't be started)?" Y || RESTART_AFTER_BACKUP=0; fi
+    fi
+    ask_yn "Keep the local bundle in $BUNDLE_BASE as a backup afterwards?" Y || KEEP_BUNDLE=0
+    ask_yn "Delete the staging copy on the target after a successful restore?" Y || CLEAN_REMOTE=0
+  else
+    if (( STOP_SRC )); then ask_yn "Start the stack again after the backup?" Y || RESTART_AFTER_BACKUP=0; fi
+  fi
+
+  # compression: zstd if available on both ends
+  COMP=gzip
+  if command -v zstd >/dev/null && { [[ $MODE == 2 ]] || [[ ${PF[zstd]:-0} == 1 ]]; }; then COMP=zstd; fi
+
+  # images to ship
+  SHIP_IMAGES=()
+  case $IMG_MODE in
+    auto) SHIP_IMAGES=("${IMG_LOCAL[@]}") ;;
+    all)  SHIP_IMAGES=("${IMG_LOCAL[@]}" "${IMG_REMOTE[@]}") ;;
+  esac
+
+  # -------------------------------------------------------------- summary
+  BUNDLE="$BUNDLE_BASE/$PROJECT-$TS"
+  echo; hr
+  printf '%sPLAN%s\n' "$B" "$N"
+  if [[ $MODE == 1 ]]; then
+    printf '  migrate  %s  ->  %s:%s\n' "$SRC_DIR" "$TARGET" "$R_DEST"
+  else
+    printf '  backup   %s  ->  %s\n' "$SRC_DIR" "$BUNDLE"
+  fi
+  local nvol=0 i; for i in "${!V_MODE[@]}"; do [[ ${V_MODE[i]} == data ]] && nvol=$((nvol+1)); done
+  printf '  data     stack dir + %d volume(s)%s, %s images shipped, ~%s, %s compression\n' "$nvol" \
+    "$( (( WITH_BINDS && ${#B_EXT[@]} )) && echo " + ${#B_EXT[@]} outside bind(s)")" "${#SHIP_IMAGES[@]}" "$(hsize "$DATA_TOTAL")" "$COMP"
+  (( RUNNING > 0 )) && printf '  source   %s during backup\n' "$( (( STOP_SRC )) && echo "STOPPED" || echo "left RUNNING (hot copy – DBs may be inconsistent!)")"
+  if [[ $MODE == 1 ]]; then
+    printf '  target   %s, start=%s, conflicts: dir=%s vols=%s binds=%s\n' "$TARGET" \
+      "$( (( START_TARGET )) && echo yes || echo NO)" "$DEST_CONFLICT" "$VOL_CONFLICT" "$BIND_CONFLICT"
+    (( START_TARGET )) && printf '  after    source -> %s; on failure: %s\n' \
+      "$(case $SRC_AFTER in 1) echo down;; 2) echo stopped;; 3) echo running;; esac)" \
+      "$( (( ROLLBACK )) && echo "stop target, restart source" || echo "leave as is")"
+    printf '  bundle   %s (%s)\n' "$BUNDLE" "$( (( KEEP_BUNDLE )) && echo kept || echo "deleted after success")"
+  fi
+  hr
+  if (( ! YES )); then
+    local go
+    read -r -p "  Type ${B}go${N} to start (anything else aborts): " go </dev/tty || go=''
+    [[ ${go,,} == go ]] || die "aborted, nothing was changed"
+  fi
+
+  # ============================================================= execute
+  mkdir -p "$BUNDLE/volumes"
+  LOG="$BUNDLE/stackmove.log"
+  exec > >(tee -a "$LOG") 2>&1
+  T0=$SECONDS
+  SRC_STOPPED_BY_US=0; FINISHED=0
+  trap 'main_exit $?' EXIT
+
+  STEPS=3   # stack dir, volumes, manifest
+  (( STOP_SRC )) && STEPS=$((STEPS+1))
+  (( WITH_BINDS && ${#B_EXT[@]} )) && STEPS=$((STEPS+1))
+  ((${#SHIP_IMAGES[@]})) && STEPS=$((STEPS+1))
+  if [[ $MODE == 1 ]]; then STEPS=$((STEPS+2)); (( START_TARGET )) && STEPS=$((STEPS+1)); fi
+  if (( MODE == 2 && STOP_SRC && RESTART_AFTER_BACKUP )); then STEPS=$((STEPS+1)); fi
+
+  if (( STOP_SRC )); then
+    step "Stopping stack '$PROJECT' here"
+    docker compose stop
+    SRC_STOPPED_BY_US=1
+    done_step "stopped"
+  fi
+
+  step "Backing up stack directory"
+  local ext; ext=$(comp_ext)
+  tar_out "$BUNDLE/stack.tar.$ext" "$STACK_SIZE" "stack dir" -C "$SRC_DIR" .
+  done_step "stack.tar.$ext  $(hsize "$(stat -c %s "$BUNDLE/stack.tar.$ext")")"
+
+  step "Backing up volumes"
+  : >"$BUNDLE/volumes.tsv"
+  for i in "${!V_KEY[@]}"; do
+    local f='-'
+    if [[ ${V_MODE[i]} == data ]]; then
+      f="volumes/${V_NAME[i]}.tar.$ext"
+      tar_out "$BUNDLE/$f" "${V_SIZE[i]}" "${V_NAME[i]}" -C "${V_MP[i]}" .
+      ok "${V_NAME[i]}  $(hsize "${V_SIZE[i]}") -> $(hsize "$(stat -c %s "$BUNDLE/$f")")"
+    else
+      info "${V_NAME[i]}: skipped (${V_WHY[i]})"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "${V_KEY[i]}" "${V_NAME[i]}" "${V_EXT[i]}" "${V_MODE[i]}" "$f" >>"$BUNDLE/volumes.tsv"
+  done
+  done_step "volumes done"
+
+  : >"$BUNDLE/binds.txt"
+  if (( WITH_BINDS && ${#B_EXT[@]} )); then
+    step "Backing up bind mounts outside the stack dir"
+    local -a rel=()
+    local bsz=0
+    for i in "${!B_EXT[@]}"; do rel+=("${B_EXT[i]#/}"); bsz=$((bsz + ${B_SIZE[i]:-0})); printf '%s\n' "${B_EXT[i]}" >>"$BUNDLE/binds.txt"; done
+    tar_out "$BUNDLE/binds.tar.$ext" "$bsz" "binds" -C / "${rel[@]}"
+    done_step "binds.tar.$ext  $(hsize "$(stat -c %s "$BUNDLE/binds.tar.$ext")")"
+  fi
+
+  if ((${#SHIP_IMAGES[@]})); then
+    step "Saving ${#SHIP_IMAGES[@]} image(s)"
+    set +e
+    docker save "${SHIP_IMAGES[@]}" | meter "$IMG_SIZE_ALL" "images" | comp_cmd >"$BUNDLE/images.tar.$ext"
+    local st=("${PIPESTATUS[@]}"); set -e
+    (( st[0] == 0 && st[2] == 0 )) || die "docker save failed"
+    done_step "images.tar.$ext  $(hsize "$(stat -c %s "$BUNDLE/images.tar.$ext")")"
+  fi
+
+  step "Writing manifest"
+  printf '%s\n' "${PORTS[@]}" | sed '/^$/d' >"$BUNDLE/ports.tsv"
+  : >"$BUNDLE/extnets.tsv"
+  for i in "${!EXTNET[@]}"; do printf '%s\t%s\n' "${EXTNET[i]}" "${EXTNET_DRV[i]}" >>"$BUNDLE/extnets.tsv"; done
+  {
+    printf 'SM_VERSION=%q\n' "$VERSION"
+    printf 'PROJECT=%q\n' "$PROJECT"
+    printf 'PROJECT_EXPLICIT=%q\n' "$PROJECT_EXPLICIT"
+    printf 'SRC_DIR=%q\n' "$SRC_DIR"
+    printf 'SRC_HOST=%q\n' "$(hostname)"
+    printf 'SRC_ARCH=%q\n' "$(uname -m)"
+    printf 'CREATED=%q\n' "$(date -Is)"
+    printf 'COMP=%q\n' "$COMP"
+    printf 'HAS_IMAGES=%q\n' "$( ((${#SHIP_IMAGES[@]})) && echo 1 || echo 0)"
+    printf 'HAS_BINDS=%q\n' "$( (( WITH_BINDS && ${#B_EXT[@]} )) && echo 1 || echo 0)"
+    printf 'WAS_STOPPED=%q\n' "$( (( STOP_SRC || RUNNING == 0 )) && echo 1 || echo 0)"
+  } >"$BUNDLE/meta.env"
+  cp "$SELF" "$BUNDLE/stackmove.sh"; chmod +x "$BUNDLE/stackmove.sh"
+  done_step "bundle ready: $BUNDLE ($(hsize "$(du -sb "$BUNDLE" | cut -f1)"))"
+
+  if [[ $MODE == 2 ]]; then
+    if (( STOP_SRC && RESTART_AFTER_BACKUP )); then
+      step "Starting stack here again"
+      docker compose start; SRC_STOPPED_BY_US=0
+      done_step "started"
+    fi
+    FINISHED=1
+    echo; hr
+    ok "${B}Backup complete${N} in $((SECONDS-T0))s:  $BUNDLE"
+    echo "    To restore on another host: copy that directory over, then run"
+    echo "      bash $(basename "$BUNDLE")/stackmove.sh restore $(basename "$BUNDLE")"
+    hr
+    return 0
+  fi
+
+  # ---------------------------------------------------------- transfer
+  step "Copying bundle to $TARGET"
+  local rb="$RSTAGE/bundle"
+  if command -v rsync >/dev/null && [[ ${PF[rsync]:-0} == 1 ]]; then
+    rsync -a --partial --info=progress2 -e "ssh ${SSH_OPTS[*]}" \
+      --rsync-path="${RSUDO:+$RSUDO }rsync" --exclude stackmove.log "$BUNDLE/" "$TARGET:$rb/"
+  else
+    tar -C "$BUNDLE" --exclude ./stackmove.log -cf - . | meter "$(du -sb "$BUNDLE" | cut -f1)" "transfer" \
+      | rssh "${RSUDO:+$RSUDO }mkdir -p $(printf %q "$rb") && ${RSUDO:+$RSUDO }tar -C $(printf %q "$rb") -xf -"
+  fi
+  done_step "copied"
+
+  step "Restoring on $TARGET:$R_DEST"
+  local -a rargs=(bash "$RSTAGE/stackmove.sh" restore "$rb" --yes --dest "$R_DEST"
+                  --wait "$o_wait" --dest-conflict "$DEST_CONFLICT" --vol-conflict "$VOL_CONFLICT" --bind-conflict "$BIND_CONFLICT")
+  (( START_TARGET )) || rargs+=(--no-start)
+  set +e
+  rcmd "${rargs[@]}" 2>&1 | sed -u "s/^/    ${D}│${N} /"
+  local rrc=${PIPESTATUS[0]}
+  set -e
+
+  if (( rrc != 0 )); then
+    if (( rrc == 10 )) && (( ROLLBACK )); then
+      warn "stack came up unhealthy on target – stopping it there"
+      rcmd bash -c "cd $(printf %q "$R_DEST") && docker compose stop" || true
+    fi
+    die "restore on target failed (exit $rrc). Bundle kept: $BUNDLE  (target staging: $RSTAGE)"
+  fi
+  (( START_TARGET )) && done_step "running and healthy on target" || done_step "restored (not started)"
+
+  if (( START_TARGET )); then
+    step "Source stack -> $(case $SRC_AFTER in 1) echo down;; 2) echo stopped;; 3) echo running;; esac)"
+    case $SRC_AFTER in
+      1) docker compose down ;;
+      2) docker compose stop ;;
+      3) docker compose up -d ;;
+    esac
+    SRC_STOPPED_BY_US=0
+    done_step
+  elif (( RESTART_AFTER_BACKUP && SRC_STOPPED_BY_US )); then
+    docker compose start; SRC_STOPPED_BY_US=0
+  fi
+  FINISHED=1
+
+  (( CLEAN_REMOTE )) && rcmd rm -rf -- "$RSTAGE" || true
+  if (( ! KEEP_BUNDLE )); then rm -rf -- "$BUNDLE"; fi
+
+  echo; hr
+  ok "${B}Migration complete${N} in $((SECONDS-T0))s:  $SRC_DIR  ->  $TARGET:$R_DEST"
+  (( KEEP_BUNDLE )) && echo "    local backup bundle: $BUNDLE"
+  (( START_TARGET )) || echo "    not started on target – fix the port conflicts, then: cd $R_DEST && docker compose up -d"
+  hr
+}
+
+pre_exit() {
+  [[ -n ${RSTAGE:-} && ${SSH_OPEN:-0} == 1 ]] && { rcmd rm -rf -- "$RSTAGE" >/dev/null 2>&1 || true; }
+  ssh_close
+}
+
+main_exit() {
+  local rc=$1
+  if (( rc != 0 )) && (( ${SRC_STOPPED_BY_US:-0} )) && (( ! ${FINISHED:-0} )) && (( ${ROLLBACK:-1} )); then
+    warn "something failed – starting the stack here again so nothing stays down"
+    (cd "$SRC_DIR" && docker compose start) || warn "could not restart source stack – run 'docker compose up -d' in $SRC_DIR"
+  fi
+  ssh_close
+}
+
+# ====================================================================== RESTORE
+cmd_restore() {
+  local bundle='' dest='' start=1 wait=120 cleanup=0 dconf='' vconf='' bconf=''
+  while (($#)); do
+    case $1 in
+      --dest) dest=$2; shift ;;
+      --no-start) start=0 ;;
+      --wait) wait=$2; shift ;;
+      --cleanup) cleanup=1 ;;
+      --dest-conflict) dconf=$2; shift ;;
+      --vol-conflict) vconf=$2; shift ;;
+      --bind-conflict) bconf=$2; shift ;;
+      -y|--yes) YES=1 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option $1" ;;
+      *) bundle=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $bundle ]] || die "usage: stackmove restore <bundle-dir>"
+  bundle=$(readlink -f "$bundle")
+  [[ -f $bundle/meta.env ]] || die "$bundle is not a stackmove bundle (no meta.env)"
+  # shellcheck disable=SC1091
+  source "$bundle/meta.env"
+  check_docker
+  if [[ $COMP == zstd ]]; then ensure_pkg zstd zstd required; fi
+  local ext; ext=$(comp_ext)
+  local T0=$SECONDS
+
+  info "bundle: $PROJECT from $SRC_HOST:$SRC_DIR ($CREATED)"
+  [[ -n $dest ]] || ask dest "Restore stack directory to" "$SRC_DIR"
+  dest=$(readlink -m "$dest")
+
+  # predicted project name on this host (for volume-name conflicts)
+  local tproj; tproj=$(predict_project "$dest" "$PROJECT" "$PROJECT_EXPLICIT")
+  if [[ $tproj != "$PROJECT" ]]; then
+    warn "project name here will be '$tproj' (was '$PROJECT') because the directory name differs – volume names change accordingly"
+  fi
+
+  # ------------------------------------------------ checks (no changes yet)
+  local -a vkey=() vname=() vext=() vmode=() vfile=()
+  local k n e m f
+  while IFS=$'\t' read -r k n e m f; do
+    [[ -z $k ]] && continue
+    vkey+=("$k"); vext+=("$e"); vmode+=("$m"); vfile+=("$f")
+    vname+=("$(predict_volname "$k" "$n" "$e" "$PROJECT" "$tproj")")
+  done <"$bundle/volumes.tsv"
+
+  if [[ -d $dest && -n $(ls -A "$dest" 2>/dev/null) ]]; then
+    if [[ -z $dconf ]]; then ask_yn "$dest exists and isn't empty. Move it aside and replace?" N && dconf=backup || dconf=abort; fi
+    [[ $dconf == backup ]] || die "$dest already exists (use --dest-conflict backup)"
+  fi
+  local -a vconflict=() i
+  for i in "${!vkey[@]}"; do
+    [[ ${vmode[i]} == data ]] && docker volume inspect "${vname[i]}" >/dev/null 2>&1 && vconflict+=("${vname[i]}")
+  done
+  if ((${#vconflict[@]})); then
+    if [[ -z $vconf ]]; then ask_yn "volume(s) exist here: ${vconflict[*]}. Overwrite their contents?" N && vconf=overwrite || vconf=abort; fi
+    [[ $vconf == overwrite ]] || die "volumes already exist: ${vconflict[*]} (use --vol-conflict overwrite)"
+  fi
+  local -a binds=() bconflict=()
+  if [[ $HAS_BINDS == 1 ]]; then
+    mapfile -t binds <"$bundle/binds.txt"
+    for f in "${binds[@]}"; do [[ -n $f && -e $f ]] && bconflict+=("$f"); done
+    if ((${#bconflict[@]})); then
+      if [[ -z $bconf ]]; then
+        local c; ask_choice c "bind path(s) exist here: ${bconflict[*]}" 1 "move existing aside" "merge (overwrite files)" "abort"
+        bconf=$(case $c in 1) echo backup;; 2) echo merge;; *) echo abort;; esac)
+      fi
+      [[ $bconf == abort ]] && die "bind paths already exist: ${bconflict[*]} (use --bind-conflict backup|merge)"
+    fi
+  fi
+  if [[ $HAS_IMAGES == 1 && $SRC_ARCH != "$(uname -m)" ]]; then
+    warn "bundle images are $SRC_ARCH but this host is $(uname -m) – they'll be loaded but may not run"
+  fi
+  if (( start )) && [[ -s $bundle/ports.tsv ]]; then
+    local conf
+    if ! conf=$(port_conflicts <"$bundle/ports.tsv"); then
+      printf '%s\n' "$conf" | sed 's/^/        /'
+      die "port conflicts on this host – free them, or use --no-start to restore without starting"
+    fi
+    ok "ports free: $(cut -f3,1 "$bundle/ports.tsv" | awk -F'\t' '{printf "%s/%s ", $2, $1}')"
+  fi
+
+  # ------------------------------------------------------------- restore
+  local bak=".stackmove-bak-$TS"
+  if [[ -d $dest && -n $(ls -A "$dest" 2>/dev/null) ]]; then
+    mv -- "$dest" "$dest$bak"; warn "moved existing $dest -> $dest$bak"
+  fi
+  mkdir -p "$dest"
+  tar_in "$bundle/stack.tar.$ext" "$dest" "stack dir"
+  ok "stack directory restored to $dest"
+
+  if [[ $HAS_BINDS == 1 ]]; then
+    if [[ $bconf == backup ]]; then
+      for f in "${bconflict[@]}"; do mv -- "$f" "$f$bak"; warn "moved existing $f -> $f$bak"; done
+    fi
+    tar_in "$bundle/binds.tar.$ext" / "bind mounts"
+    ok "bind mounts restored: ${binds[*]}"
+  fi
+
+  local nn drv
+  while IFS=$'\t' read -r nn drv; do
+    [[ -z $nn ]] && continue
+    if ! docker network inspect "$nn" >/dev/null 2>&1; then
+      if [[ $drv == bridge || $drv == unknown ]]; then
+        docker network create "$nn" >/dev/null; ok "created external network $nn (bridge)"
+      else
+        warn "external network '$nn' used driver '$drv' on the source – create it by hand (e.g. macvlan needs parent iface/subnet)"
+      fi
+    fi
+  done <"$bundle/extnets.tsv"
+
+  for i in "${!vkey[@]}"; do
+    if [[ ${vext[i]} == true ]] && ! docker volume inspect "${vname[i]}" >/dev/null 2>&1; then
+      docker volume create "${vname[i]}" >/dev/null; ok "created external volume ${vname[i]}"
+    fi
+  done
+
+  if [[ $HAS_IMAGES == 1 ]]; then
+    info "loading images …"
+    set +e
+    decomp_cmd <"$bundle/images.tar.$ext" | meter "$(stat -c %s "$bundle/images.tar.$ext")" images | docker load
+    local st=("${PIPESTATUS[@]}"); set -e
+    (( st[0] == 0 && st[2] == 0 )) || die "docker load failed"
+  fi
+
+  cd "$dest"
+  info "creating containers/volumes (pulls missing images) …"
+  docker compose up --no-start
+  local actual_proj
+  actual_proj=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -1 | tr -d "\"'")
+  actual_proj=${actual_proj:-$tproj}
+
+  for i in "${!vkey[@]}"; do
+    [[ ${vmode[i]} == data ]] || continue
+    local vn="${vname[i]}"
+    if [[ ${vext[i]} != true ]]; then
+      local found
+      found=$(docker volume ls -q --filter "label=com.docker.compose.project=$actual_proj" --filter "label=com.docker.compose.volume=${vkey[i]}" | head -1)
+      if [[ -n $found ]]; then vn=$found
+      elif ! docker volume inspect "$vn" >/dev/null 2>&1; then
+        docker volume create --label "com.docker.compose.project=$actual_proj" --label "com.docker.compose.volume=${vkey[i]}" "$vn" >/dev/null
+      fi
+    fi
+    local mp; mp=$(docker volume inspect -f '{{.Mountpoint}}' "$vn")
+    [[ -n $mp && $mp == /* && -d $mp ]] || die "volume $vn: mountpoint '$mp' not accessible"
+    find "$mp" -mindepth 1 -delete     # clear anything docker pre-populated from the image
+    tar_in "$bundle/${vfile[i]}" "$mp" "$vn"
+    ok "volume $vn restored ($(hsize "$(du -sb "$mp" | cut -f1)"))"
+  done
+
+  local rc=0
+  if (( start )); then
+    if [[ -s $bundle/ports.tsv ]] && ! conf=$(port_conflicts <"$bundle/ports.tsv"); then
+      printf '%s\n' "$conf"; warn "ports got taken in the meantime – not starting"; rc=11
+    else
+      info "starting stack …"
+      docker compose up -d
+      wait_healthy "$wait" || rc=10
+    fi
+  fi
+
+  if (( cleanup && rc == 0 )) && [[ -f $bundle/meta.env && $bundle != / ]]; then rm -rf -- "$bundle"; fi
+  if (( rc == 0 )); then ok "restore finished in $((SECONDS-T0))s"; fi
+  return $rc
+}
+
+wait_healthy() {
+  local timeout=$1 t=0 good=0 svc state health code pending report
+  info "waiting up to ${timeout}s for services to be running/healthy …"
+  while :; do
+    pending=0; report=''
+    while IFS='|' read -r svc state health code; do
+      [[ -z $svc ]] && continue
+      case $state in
+        running) [[ -z $health || $health == healthy ]] || pending=1 ;;
+        exited)  [[ $code == 0 ]] || pending=1 ;;   # one-shot jobs that exit 0 are fine
+        *) pending=1 ;;
+      esac
+      report+="$svc=$state${health:+($health)} "
+    done < <(docker compose ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.ExitCode}}')
+    if (( ! pending )); then
+      good=$((good+1))
+      if (( good >= 3 )); then ok "all services up: $report"; return 0; fi
+    else
+      good=0
+    fi
+    if (( t >= timeout )); then
+      warn "not healthy after ${timeout}s: $report"
+      docker compose ps -a || true
+      docker compose logs --tail 20 || true
+      return 1
+    fi
+    sleep 3; t=$((t+3))
+  done
+}
+
+# ==================================================================== PORTCHECK
+cmd_portcheck() {
+  local tsv
+  if [[ -n ${1:-} ]]; then
+    tsv="$1/ports.tsv"; [[ -f $tsv ]] || die "no ports.tsv in $1"
+  else
+    check_docker; ensure_pkg jq jq required
+    tsv=$(mktemp)
+    docker compose config --format json | jq -r '.services | to_entries[] | .key as $s | .value.ports[]? |
+      select((.published // "") | tostring != "") |
+      [ (.protocol // "tcp"), ((.host_ip // "") | if . == "" then "-" else . end),
+        (.published | tostring), $s, (.target | tostring) ] | @tsv' >"$tsv"
+  fi
+  [[ -s $tsv ]] || { ok "no published ports"; return 0; }
+  local out
+  if out=$(port_conflicts <"$tsv"); then
+    ok "all ports free: $(awk -F'\t' '{printf "%s/%s ", $3, $1}' "$tsv")"
+  else
+    printf '%s\n' "$out" | sed 's/^/  /'; return 1
+  fi
+}
+
+# ========================================================================= main
+case "${1:-}" in
+  restore)    shift; need_root restore "$@"; cmd_restore "$@" ;;
+  portcheck)  shift; cmd_portcheck "$@" ;;
+  _preflight) shift; cmd_remote_preflight "$@" ;;
+  -h|--help|help) usage ;;
+  version|--version) echo "stackmove $VERSION" ;;
+  *) need_root "$@"; cmd_main "$@" ;;
+esac
