@@ -19,6 +19,12 @@ stackmove
 sudo curl -fsSL https://raw.githubusercontent.com/sam-morin/stackmove/main/stackmove -o /usr/local/bin/stackmove && sudo chmod +x /usr/local/bin/stackmove && stackmove
 ```
 
+*or without sudo:*
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sam-morin/stackmove/main/stackmove -o /usr/local/bin/stackmove && chmod +x /usr/local/bin/stackmove && stackmove
+```
+
 **Run once without installing:**
 
 ```bash
